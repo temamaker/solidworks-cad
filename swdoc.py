@@ -6,6 +6,8 @@
   python swdoc.py --find fillet                    # page names containing a word (members, enums, examples)
   python swdoc.py --grep "collision detection"     # full-text regex search of page bodies (first call builds an index, ~1 min)
   python swdoc.py --page Create_Mates_Example_VB.htm   # print any page by file name (examples are VBA: translate)
+The Simulation API (cworksapi.chm: ICosmosWorks, ICWStudy, ICWResults ..., swsXxx_e enums) is indexed
+too - same commands: `swdoc.py ICWResults GetMinMaxStress`, `--enum swsStrengthUnit_e`, `--find Mesh_Control`.
 Add --full to print the whole page instead of the trimmed view.
 """
 import os, re, sys, html, glob
@@ -15,6 +17,8 @@ API = os.path.join(ROOT, "sldworksapi")
 CONST = os.path.join(ROOT, "swconst")
 PFX = "SolidWorks.Interop.sldworks~SolidWorks.Interop.sldworks."
 CPFX = "SolidWorks.Interop.swconst~SolidWorks.Interop.swconst."
+SIM = os.path.join(ROOT, "cworksapi")                 # Simulation API: interfaces AND enums in one help file
+SPFX = "SolidWorks.Interop.cosworks~SolidWorks.Interop.cosworks."
 
 
 def text_of(path):
@@ -49,21 +53,27 @@ def show(path, full, enum=False):
 
 def index():
     """One plain-text file of every API page, built on first use (about a minute), for fast --grep."""
-    p = os.path.join(ROOT, "_index.txt")
-    if not os.path.exists(p):
-        with open(p, "w", encoding="utf-8") as out:
-            for f in sorted(os.listdir(API)):
-                if f.lower().endswith((".htm", ".html")):
-                    try:
-                        out.write("\x00" + f + "\n" + text_of(os.path.join(API, f)) + "\n")
-                    except OSError:
-                        pass
-    return open(p, encoding="utf-8").read().split("\x00")
+    pages = []
+    for d, name in ((API, "_index.txt"), (SIM, "_index_sim.txt")):
+        p = os.path.join(ROOT, name)
+        if not os.path.isdir(d):
+            continue
+        if not os.path.exists(p):
+            with open(p, "w", encoding="utf-8") as out:
+                for f in sorted(os.listdir(d)):
+                    if f.lower().endswith((".htm", ".html")):
+                        try:
+                            out.write("\x00" + f + "\n" + text_of(os.path.join(d, f)) + "\n")
+                        except OSError:
+                            pass
+        pages += open(p, encoding="utf-8").read().split("\x00")
+    return pages
 
 
 def ensure_docs():
     """First use on a machine: decompile the installed .chm help files into ROOT (about a minute)."""
-    if os.path.isdir(API) and len(os.listdir(API)) > 1000:
+    have = os.path.isdir(API) and len(os.listdir(API)) > 1000
+    if have and os.path.isdir(SIM):
         return
     import shutil, subprocess, tempfile
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -73,9 +83,9 @@ def ensure_docs():
         SW_DIR = r"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS"
     tmp = tempfile.mkdtemp(prefix="swchm")          # hh.exe cannot handle spaces in paths
     print("building offline API help in", ROOT, "...", file=sys.stderr)
-    for n in ("sldworksapi", "swconst", "sldworksapiprogguide"):
+    for n in ("sldworksapi", "swconst", "sldworksapiprogguide", "cworksapi"):
         src = os.path.join(SW_DIR, "api", n + ".chm")
-        if not os.path.exists(src):
+        if not os.path.exists(src) or (have and n != "cworksapi"):
             continue
         shutil.copy(src, tmp)
         out = os.path.join(tmp, n)
@@ -87,6 +97,7 @@ def ensure_docs():
             shutil.rmtree(dst)
         shutil.move(out, dst)
     shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(SIM, exist_ok=True)                  # no Simulation help installed: do not retry every call
     if not os.path.isdir(API):
         raise SystemExit("could not build API help: no .chm files under %s\\api" % SW_DIR)
 
@@ -100,12 +111,15 @@ def main(a):
     if a[0] == "--enum":
         p = os.path.join(CONST, CPFX + a[1] + ".html")
         if not os.path.exists(p):
+            p = os.path.join(SIM, SPFX + a[1] + ".html")
+        if not os.path.exists(p):
             c = [os.path.basename(x)[len(CPFX):-5] for x in glob.glob(os.path.join(CONST, CPFX + "*" + a[1] + "*.html"))]
+            c += [os.path.basename(x)[len(SPFX):-5] for x in glob.glob(os.path.join(SIM, SPFX + "*" + a[1] + "*_e.html"))]
             print("no such enum; candidates:", c[:60]); return
         show(p, full, enum=True)
     elif a[0] == "--find":
         w = a[1].lower()
-        for d, pf in ((API, PFX), (CONST, CPFX)):
+        for d, pf in ((API, PFX), (CONST, CPFX), (SIM, SPFX)):
             for f in sorted(os.listdir(d)):
                 if w in f.lower() and "_members" not in f and "_methods" not in f and "_properties" not in f:
                     print(f[len(pf):] if f.startswith(pf) else f)
@@ -115,29 +129,34 @@ def main(a):
         for page in index():
             if rx.search(page):
                 f = page.split("\n", 1)[0]
-                print(f[len(PFX):] if f.startswith(PFX) else f)
+                print(f[len(PFX):] if f.startswith(PFX) else f[len(SPFX):] if f.startswith(SPFX) else f)
                 n += 1
                 if n >= 150:
                     print("... (truncated at 150)"); break
     elif a[0] == "--page":
-        for d in (API, CONST, os.path.join(ROOT, "sldworksapiprogguide")):
-            for cand in (a[1], PFX + a[1], CPFX + a[1]):
+        for d in (API, CONST, os.path.join(ROOT, "sldworksapiprogguide"), SIM):
+            for cand in (a[1], PFX + a[1], CPFX + a[1], SPFX + a[1]):
                 p = os.path.join(d, cand)
                 if os.path.exists(p):
                     show(p, True); return
         print("not found")
     elif len(a) == 1:
         p = os.path.join(API, PFX + a[0] + "_members.html")
+        if not os.path.exists(p):
+            p = os.path.join(SIM, SPFX + a[0] + "_members.html")
         if os.path.exists(p):
             show(p, full)
         else:
             print("no such interface; try --find", a[0])
     else:
         p = os.path.join(API, PFX + a[0] + "~" + a[1] + ".html")
+        if not os.path.exists(p):
+            p = os.path.join(SIM, SPFX + a[0] + "~" + a[1] + ".html")
         if os.path.exists(p):
             show(p, full)
         else:
             c = [os.path.basename(x)[len(PFX):-5] for x in glob.glob(os.path.join(API, PFX + "*~" + a[1] + "*.html"))]
+            c += [os.path.basename(x)[len(SPFX):-5] for x in glob.glob(os.path.join(SIM, SPFX + "*~" + a[1] + "*.html"))]
             print("not found; candidates:", c[:60])
 
 

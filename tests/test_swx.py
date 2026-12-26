@@ -2,6 +2,7 @@ import sys, math, traceback, os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from swx import *
 OUT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "test_out")
+os.makedirs(OUT, exist_ok=True)
 res = []
 def T(name, fn):
     try:
@@ -51,6 +52,20 @@ def meas():
     return measure(doc, [fs[0]["obj"], fs[1]["obj"]])
 T("measure", meas)
 T("snapshot", lambda: snapshot(doc, os.path.join(OUT, "iso.png")))
+def snap_box():
+    # zoom on the region around the hole in every standard view: the model must fill the picture
+    # (regression: the box used to be passed in model space, which is right for 'front' only and
+    # gave an empty picture in iso / top / back ...)
+    from PIL import Image
+    out = {}
+    for vw in ("front", "back", "top", "bottom", "left", "right", "iso"):
+        im = Image.open(snapshot(doc, os.path.join(OUT, "box_%s.png" % vw), vw, (700, 500), box=((15, 15, 0), (45, 45, 20)))).convert("L")
+        px = im.load(); w, h = im.size
+        pts = [(x, y) for x in range(0, w, 5) for y in range(0, h, 5)]
+        out[vw] = round(sum(1 for q in pts if px[q] < 190) / len(pts), 2)
+        assert out[vw] > 0.3, "view %s: model covers only %s of the picture" % (vw, out)
+    return out
+T("snapshot box= in every view", snap_box)
 T("contact_sheet", lambda: contact_sheet(doc, os.path.join(OUT, "sheet.png")))
 T("configs", lambda: (configs(doc), active_config(doc), add_config(doc, "B"), configs(doc)))
 T("config dim", lambda: (set_dim(doc, "D1@Fillet1", 8), rebuild(doc), mass_props(doc)["volume_mm3"], show_config(doc, "Default"), mass_props(doc)["volume_mm3"]))
@@ -79,6 +94,22 @@ T("add comp", lambda: add_component(a, p).Name2)
 T("add comp2", lambda: add_component(a, p, (50,10,5)).Name2)
 T("components", lambda: [(c.Name2, c.IsFixed()) for c in components(a)])
 T("asm mass", lambda: mass_props(a))
+def asm_bbox():
+    b = bbox(a)                                   # two copies of the part, the second moved by (50, 10, 5)
+    pb = bbox(cast(components(a)[0].GetModelDoc2(), "IModelDoc2"))
+    size = tuple(round(b[1][i] - b[0][i], 6) for i in range(3))
+    exp = tuple(round(pb[1][i] - pb[0][i] + d, 6) for i, d in enumerate((50, 10, 5)))
+    assert size == exp, (b, pb, size, exp)
+    return b
+T("bbox on an assembly document = union of the component boxes", asm_bbox)
+def surf_kinds():
+    d = new_part()
+    sk = Sketch(d, "Front Plane"); sk.rect(0, 0, 40, 30); extrude(d, sk.close(), 10)
+    ns, ne = len(faces(d)), len(edges(d))
+    assert (ns, ne) == (6, 12) and len(bodies(d, "surface")) == 0 and len(faces(d, kind="surface")) == 0, (ns, ne)
+    assert len(faces(d, kind="all")) == 6 and len(edges(d, kind="all")) == 12 and "body" in edges(d, kind="all")[0]
+    close(d); return ns, ne
+T("faces/edges/bodies kind= solid | surface | all", surf_kinds)
 T("interferences", lambda: interferences(a))
 T("mates", lambda: mates(a))
 print("\nFAILED:", [n for n, ok in res if not ok])

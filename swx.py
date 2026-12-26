@@ -146,8 +146,8 @@ def sw_dialogs():
 
 def start_sw():
     """Make sure SOLIDWORKS is running and warmed up (starts it if needed, opens and closes a blank
-    part so templates and libraries are loaded). Call this BEFORE any clock starts - a timed task,
-    a demo. Returns True if this call started SOLIDWORKS (then it is yours to close with quit_sw),
+    part so templates and libraries are loaded). Call this BEFORE anything time-critical,
+    e.g. a demo. Returns True if this call started SOLIDWORKS (then it is yours to close with quit_sw),
     False if it was already running (it may hold the user's documents: leave it open)."""
     was_running = sw_process() is not None
     connect()
@@ -192,12 +192,114 @@ def quit_sw(discard_unsaved=False):
     return docs
 
 
+def _md5(path):
+    import hashlib
+    with open(path, "rb") as f:
+        return hashlib.md5(f.read()).hexdigest()
+
+
+def _reg(key, name, value=None, typ=None, delete=False):
+    """Read (value, type) of an HKCU registry value, None if absent; or write / delete it."""
+    import winreg
+    if value is None and not delete:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                return winreg.QueryValueEx(k, name)
+        except OSError:
+            return None
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as k:
+        if delete:
+            winreg.DeleteValue(k, name)
+        else:
+            winreg.SetValueEx(k, name, 0, typ, value)
+
+
+class preserved:
+    """with preserved(folder, files=[...], registry=[(key, value_name)]):  change them, do the job
+
+    The general rule for every setting or data file of the user: back up first, restore right after the
+    job, verify. On entry the files are copied to `folder` and their md5 and the HKCU registry values
+    noted in folder\\restore.json; on exit - also after an error - everything is put back and compared, and
+    SwxError is raised if anything differs. If the script or the PC dies in between, run
+    restore_preserved(folder). Files SOLIDWORKS keeps open: enter and leave with SOLIDWORKS closed."""
+    def __init__(self, folder, files=(), registry=()):
+        self.folder, self.files, self.registry = os.path.abspath(folder), [os.path.abspath(f) for f in files], list(registry)
+
+    def __enter__(self):
+        import json, shutil
+        os.makedirs(self.folder, exist_ok=True)
+        j = os.path.join(self.folder, "restore.json")
+        if os.path.exists(j):
+            raise SwxError("an earlier job was not restored: run restore_preserved(%r) first" % self.folder)
+        fs = []
+        for i, f in enumerate(self.files):
+            if not os.path.isfile(f):
+                fs.append(dict(path=f, copy=None, md5=None))          # did not exist: removed again on restore
+                continue
+            c = os.path.join(self.folder, "%02d_%s" % (i, os.path.basename(f)))
+            shutil.copy2(f, c)
+            h = _md5(f)
+            if _md5(c) != h:
+                raise SwxError("backup copy of %s differs - nothing was changed" % f)
+            fs.append(dict(path=f, copy=c, md5=h))
+        rg = [dict(key=k, name=n, value=(_reg(k, n) or (None, None))[0], type=(_reg(k, n) or (None, None))[1]) for k, n in self.registry]
+        with open(j + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(dict(files=fs, registry=rg), fh, indent=1)
+        os.replace(j + ".tmp", j)
+        return self
+
+    def __exit__(self, *a):
+        restore_preserved(self.folder)
+        return False
+
+
+def restore_preserved(folder):
+    """Put back what preserved() saved in `folder`, verify md5s and registry values, and retire the note
+    (restore.json -> restored.json; the copies stay). Raises SwxError naming what could not be restored.
+    -> list of the files and values restored."""
+    import json, shutil
+    j = os.path.join(os.path.abspath(folder), "restore.json")
+    if not os.path.exists(j):
+        raise SwxError("nothing to restore in %s" % folder)
+    with open(j, encoding="utf-8") as fh:
+        d = json.load(fh)
+    bad, done = [], []
+    for f in d["files"]:
+        try:
+            if f["copy"] is None:
+                if os.path.exists(f["path"]):
+                    os.remove(f["path"])
+            elif not os.path.isfile(f["path"]) or _md5(f["path"]) != f["md5"]:
+                shutil.copy2(f["copy"], f["path"])
+            if f["copy"] is not None and _md5(f["path"]) != f["md5"]:
+                raise OSError("md5 differs after the restore")
+            done.append(f["path"])
+        except OSError as e:
+            bad.append("%s: %s" % (f["path"], e))
+    for r in d["registry"]:
+        try:
+            if r["type"] is None:
+                if _reg(r["key"], r["name"]) is not None:
+                    _reg(r["key"], r["name"], delete=True)
+            else:
+                _reg(r["key"], r["name"], r["value"], r["type"])
+            if (_reg(r["key"], r["name"]) or (None,))[0] != r["value"]:
+                raise OSError("value differs after the restore")
+            done.append("%s\\%s" % (r["key"], r["name"] or "(Default)"))
+        except OSError as e:
+            bad.append("%s\\%s: %s" % (r["key"], r["name"], e))
+    if bad:
+        raise SwxError("NOT RESTORED (copies and restore.json are in %s): %s" % (folder, "; ".join(bad)))
+    os.replace(j, os.path.join(os.path.dirname(j), "restored.json"))
+    return done
+
+
 def restart_sw(max_gb=None):
     """Close all documents, exit SOLIDWORKS cleanly and start a fresh instance (SAVE FIRST - unsaved
     work is discarded). With max_gb, only restarts when the process uses more memory than that.
     SOLIDWORKS leaks memory over long automated sessions (about 2 GB with one document open is
     normal; it died with 'out of memory' at 7 GB on a 16 GB machine): call restart_sw(max_gb=4.5)
-    between problems. Document objects from before a restart are dead - re-open what you need."""
+    between jobs. Document objects from before a restart are dead - re-open what you need."""
     global _sw
     p = sw_process()
     if p and max_gb is not None and p[1] < max_gb:
@@ -233,6 +335,24 @@ def connect(visible=True):
 
 def app():
     return _sw or connect()
+
+
+class fast_api:
+    """`with fast_api(): ...` - makes out-of-process API calls about 30x faster (8 ms -> 0.2 ms per
+    call measured on SOLIDWORKS 2025) by setting ISldWorks.CommandInProgress for the block.
+    Use it around query-heavy code (edges(), faces(), big builds). It is always switched off
+    again on exit; never leave it on, the user interface is throttled while it is set."""
+
+    def __enter__(self):
+        app().CommandInProgress = True
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            app().CommandInProgress = False
+        except Exception:
+            pass
+        return False
 
 
 def new_part(template=None):
@@ -944,7 +1064,8 @@ def mass_props(doc, coordsys=None):
     com (x, y, z) mm - in the model origin frame, or in the named coordinate system if given.
     'mass_overridden' (single-body parts only) is True when the file carries an ASSIGNED mass or
     centre of mass - then suppressing or editing features does not move the part's reported centre
-    of mass at all. Provided parts sometimes do this; it is legitimate, report it, do not "fix" it. Uses IMassProperty2: the older IMassProperty returns the
+    of mass at all. An assigned mass ALONE (centre of mass left as calculated) is not flagged: compare
+    'density_g_cm3' with the material's. Supplied parts sometimes do this; it is legitimate, report it, do not "fix" it. Uses IMassProperty2: the older IMassProperty returns the
     computed instead of the assigned mass depending on the order its properties are read."""
     mp = cast(doc.Extension.CreateMassProperty2(), "IMassProperty2")
     if mp is None:
@@ -973,31 +1094,58 @@ def mass_props(doc, coordsys=None):
             "density_g_cm3": mp.Density / 1e3, "com_mm": tuple(v * 1e3 for v in c), "mass_overridden": over}
 
 
-def bodies(src):
-    """Solid bodies of a part document, or of an assembly component (IComponent2)."""
+def bodies(src, kind="solid"):
+    """Solid bodies of a part document, or of an assembly component (IComponent2).
+    kind="surface": the surface (sheet) bodies instead; kind="all": both."""
+    bt = {"solid": K.swSolidBody, "surface": K.swSheetBody, "all": K.swAllBodies}[kind]
     if isinstance(src, swm.IComponent2):
-        r = src.GetBodies3(K.swSolidBody, None)
+        r = src.GetBodies3(bt, None)
         r = r[0] if isinstance(r, tuple) and r and isinstance(r[0], (tuple, list)) else r
         return casts(r, "IBody2")
-    return casts(cast(src, "IPartDoc").GetBodies2(K.swSolidBody, True), "IBody2")
+    return casts(cast(src, "IPartDoc").GetBodies2(bt, True), "IBody2")
+
+
+def _extremes(b, lo, hi, rot=None, org=None):
+    for i in range(3):
+        for sgn in (1, -1):
+            v = [0, 0, 0]
+            v[i] = sgn
+            if rot is not None:                    # direction in the component's own frame
+                v = [sum(rot[k][j] * v[j] for j in range(3)) for k in range(3)]
+            r = b.GetExtremePoint(v[0], v[1], v[2], 0, 0, 0)
+            if not r[0]:
+                raise SwxError("GetExtremePoint failed")
+            if rot is None:
+                c = r[1 + i] * 1e3
+            else:                                  # back to the assembly frame: p = R^T-rows . q + origin
+                c = sum(rot[k][i] * r[1 + k] for k in range(3)) * 1e3 + org[i]
+            if sgn > 0:
+                hi[i] = max(hi[i], c)
+            else:
+                lo[i] = min(lo[i], c)
 
 
 def bbox(doc):
-    """Exact extents of all solid bodies along X, Y, Z: ((xmin, ymin, zmin), (xmax, ymax, zmax)) mm."""
+    """Exact extents of all solid bodies along X, Y, Z: ((xmin, ymin, zmin), (xmax, ymax, zmax)) mm.
+    On an ASSEMBLY document: of the solid bodies of every unsuppressed part component, in
+    assembly axes."""
     lo, hi = [1e99] * 3, [-1e99] * 3
+    if doc.GetType() == K.swDocASSEMBLY:
+        for c in components(doc, top_only=False):
+            try:
+                bs = bodies(c)
+            except Exception:
+                bs = []
+            if not bs or c.GetSuppression2() == 0:
+                continue
+            rot, org = comp_transform(c)                             # rows = component axes in assembly axes
+            for b in bs:
+                _extremes(b, lo, hi, rot, org)
+        if lo[0] > hi[0]:
+            raise SwxError("no solid bodies in the assembly (resolve lightweight components first)")
+        return tuple(lo), tuple(hi)
     for b in bodies(doc):
-        for i in range(3):
-            for sgn in (1, -1):
-                v = [0, 0, 0]
-                v[i] = sgn
-                r = b.GetExtremePoint(v[0], v[1], v[2], 0, 0, 0)
-                if not r[0]:
-                    raise SwxError("GetExtremePoint failed")
-                c = r[1 + i] * 1e3
-                if sgn > 0:
-                    hi[i] = max(hi[i], c)
-                else:
-                    lo[i] = min(lo[i], c)
+        _extremes(b, lo, hi)
     return tuple(lo), tuple(hi)
 
 
@@ -1027,20 +1175,31 @@ def face_desc(f):
     return d
 
 
-def faces(doc):
+def faces(doc, kind="solid"):
     """(doc may also be an assembly component: geometry is then in the COMPONENT's own frame -
     map points with comp_to_asm(); the face objects are directly usable in mate()/measure().)
     [dict] one per face: obj, type ('plane'|'cylinder'|'cone'|'sphere'|'torus'|'other'), area,
-    box (lo, hi), plus normal & point (planes, outward normal) or axis, origin, radius (cylinders)."""
-    return [face_desc(f) for b in bodies(doc) for f in b.GetFaces()]
+    box (lo, hi), plus normal & point (planes, outward normal) or axis, origin, radius (cylinders).
+    kind="surface" / "all": faces of the surface bodies / of every body (default: solid bodies only)."""
+    return [face_desc(f) for b in bodies(doc, kind) for f in b.GetFaces()]
 
 
-def edges(doc):
+def edges(doc, kind="solid"):
     """(doc may also be an assembly component, see faces().)
     [dict] one per edge: obj, type ('line'|'circle'|'other'), p1, p2, mid (mm), length,
     plus center, axis, radius for circular edges (full circles have p1 == p2). 'mid' is None when
-    it cannot be evaluated reliably - then select by adjacent faces (pick_edges) instead."""
-    return [_edge_desc(e) for b in bodies(doc) for e in casts(b.GetEdges(), "IEdge")]
+    it cannot be evaluated reliably - then select by adjacent faces (pick_edges) instead.
+    kind="surface" / "all": edges of the surface bodies / of every body; each dict then also has
+    'body' (the body's name)."""
+    if kind == "solid":
+        return [_edge_desc(e) for b in bodies(doc) for e in casts(b.GetEdges(), "IEdge")]
+    out = []
+    for b in bodies(doc, kind):
+        for e in casts(b.GetEdges() or (), "IEdge"):
+            d = _edge_desc(e)
+            d["body"] = b.Name
+            out.append(d)
+    return out
 
 
 def _edge_desc(e):
@@ -1117,12 +1276,12 @@ def is_cyl(f, radius=None, axis=None, tol=1e-3):
             and (axis is None or near(abs(f["axis"][axis]), 1, 1e-6)))
 
 
-def find_faces(doc, pred):
-    return [f for f in faces(doc) if pred(f)]
+def find_faces(doc, pred, kind="solid"):
+    return [f for f in faces(doc, kind) if pred(f)]
 
 
-def find_edges(doc, pred):
-    return [e for e in edges(doc) if pred(e)]
+def find_edges(doc, pred, kind="solid"):
+    return [e for e in edges(doc, kind) if pred(e)]
 
 
 def near(a, b, tol=1e-3):
@@ -1167,7 +1326,15 @@ def snapshot(doc, path, view="iso", size=(1400, 1000), box=None, hide_planes=Tru
         doc.Extension.SetUserPreferenceToggle(K.swDisplayPlanes, 0, False)
     doc.ShowNamedView2("", VIEWS[view])
     if box:
-        doc.ViewZoomTo2(*[v / 1e3 for v in box[0]], *[v / 1e3 for v in box[1]])
+        # ViewZoomTo2 wants the region in VIEW space (model rotated by the view orientation), not in
+        # model space: raw model coordinates only work in the front view and give an empty or
+        # misplaced picture elsewhere (iso, top, back ...). Rotate the 8 corners, take their extent.
+        o = cast(cast(doc.ActiveView, "IModelView").Orientation3, "IMathTransform").ArrayData
+        cs = [(x, y, z) for x in (box[0][0], box[1][0]) for y in (box[0][1], box[1][1]) for z in (box[0][2], box[1][2])]
+        tc = [[sum(c[i] * o[3 * i + j] for i in range(3)) / 1e3 for j in range(3)] for c in cs]
+        lo = [min(c[j] for c in tc) for j in range(3)]
+        hi = [max(c[j] for c in tc) for j in range(3)]
+        doc.ViewZoomTo2(*lo, *hi)
     else:
         doc.ViewZoomtofit2()
         doc.ViewZoomout()                          # zoom-to-fit alone clips the model at the picture edge
@@ -1230,10 +1397,12 @@ def add_component(asm_doc, path, origin=(0.0, 0.0, 0.0), config="", fixed=False)
         open_doc(path)
         activate(asm_doc)
     c = cast(asm_doc, "IAssemblyDoc").AddComponent5(path, K.swAddComponentConfigOptions_CurrentSelectedConfig, "",
-                                                    False, config, 0.0, 0.0, 0.0)
+                                                    bool(config), config, 0.0, 0.0, 0.0)   # the name is ignored unless the flag is True
     if c is None:
         raise SwxError("AddComponent5 failed for %s" % path)
     c = cast(c, "IComponent2")
+    if config and c.ReferencedConfiguration != config:
+        raise SwxError("component came in as configuration %r, not %r" % (c.ReferencedConfiguration, config))
     set_comp_transform(asm_doc, c, origin=origin)     # AddComponent5 centres the bounding box, not the origin
     if fixed:
         fix_component(asm_doc, c)
@@ -1406,7 +1575,7 @@ def first_contact(asm_doc, apply, start, stop, step, tol=1e-6, pose_ok=None, ign
     intended branch. ignore = frozensets of component-name pairs to skip (pre-existing overlaps).
     Returns (last_free_value, first_blocked_value, why) where why is ('interference', [(volume,
     [components], box)]) or ('mates', [failing mates]); the assembly is left at last_free_value.
-    What blocks the motion is part of the answer: report it and check it is what the picture shows.
+    What blocks the motion is part of the result: report it and check it is what the picture shows.
     Each evaluation is slow on big assemblies and leaks memory: progress and memory go to `log`;
     save before calling and restart_sw(max_gb=4.5) between sweeps."""
     n = [0]

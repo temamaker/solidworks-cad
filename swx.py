@@ -144,6 +144,46 @@ def sw_dialogs():
     return found
 
 
+class ok_boxes:
+    """with ok_boxes() as b: single-button SOLIDWORKS message boxes are closed meanwhile (they would block the call
+    that raised them for ever). b.count = how many there were. Boxes with a choice stay: sw_dialogs() shows them."""
+    def __init__(self, pid=None):
+        self.pid, self.count, self._stop = pid or app().GetProcessID(), 0, False
+
+    def _run(self):
+        import win32con, win32gui, win32process
+
+        def top(h, _):
+            if (win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770"
+                    and win32process.GetWindowThreadProcessId(h)[1] == self.pid):
+                b = []
+                win32gui.EnumChildWindows(h, lambda c, __: (win32gui.GetClassName(c) == "Button"
+                                                            and win32gui.IsWindowVisible(c) and b.append(c)) or True, None)
+                if len(b) == 1 and h not in self._seen:
+                    self._seen.add(h)
+                    self.count += 1
+                    win32gui.PostMessage(b[0], win32con.BM_CLICK, 0, 0)
+            return True
+        while not self._stop:
+            try:
+                win32gui.EnumWindows(top, None)
+            except Exception:
+                pass
+            time.sleep(0.3)
+
+    def __enter__(self):
+        import threading
+        self._seen = set()
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+        return self
+
+    def __exit__(self, *a):
+        self._stop = True
+        self._t.join(2)
+        return False
+
+
 def start_sw():
     """Make sure SOLIDWORKS is running and warmed up (starts it if needed, opens and closes a blank
     part so templates and libraries are loaded). Call this BEFORE anything time-critical,
@@ -543,7 +583,26 @@ class Sketch:
         return self._chk(self.m.Create3PointArc(x1 / 1e3, y1 / 1e3, 0, x2 / 1e3, y2 / 1e3, 0, xm / 1e3, ym / 1e3, 0), "arc3")
 
     def rect(self, x1, y1, x2, y2):
-        return self._chk(self.m.CreateCornerRectangle(x1 / 1e3, y1 / 1e3, 0, x2 / 1e3, y2 / 1e3, 0), "rect")
+        r = self._chk(self.m.CreateCornerRectangle(x1 / 1e3, y1 / 1e3, 0, x2 / 1e3, y2 / 1e3, 0), "rect")
+        # After one restart in a test run the tool made SQUARES of the shorter side, 11 times (cause not found; a held
+        # Shift key does that in the interface): check, and if wrong draw 4 lines
+        got = []
+        for q in r:
+            q = cast(q, "ISketchSegment")
+            if not q.ConstructionGeometry and q.GetType() == 0:
+                a = cast(q, "ISketchLine")
+                for p in (a.GetStartPoint2(), a.GetEndPoint2()):
+                    p = cast(p, "ISketchPoint")
+                    got.append((p.X * 1e3, p.Y * 1e3))
+        want = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+        is_ = (min(p[0] for p in got), min(p[1] for p in got), max(p[0] for p in got), max(p[1] for p in got))
+        if max(abs(a - b) for a, b in zip(is_, want)) < 1e-6:
+            return r
+        clear(self.doc)
+        for q in r:
+            cast(q, "ISketchSegment").Select4(True, None)
+        self.doc.EditDelete()
+        return tuple(self.polyline([(x1, y1), (x2, y1), (x2, y2), (x1, y2)], merge=True))
 
     def polyline(self, pts, closed=True, merge=False):
         """Chain of lines through pts. merge=True merges the shared endpoints - do this for sketches
@@ -782,12 +841,15 @@ def shell(doc, faces_to_remove, thickness, outward=False):
 
 
 def offset_plane(doc, base, distance, flip=False):
-    """Reference plane offset from a plane name or planar face object by distance mm. Returns IFeature."""
+    """Reference plane offset from a plane name or planar face object by distance mm. Returns IFeature.
+    flip=True (or a negative distance) = the other side of the base."""
     clear(doc)
     if isinstance(base, str):
         select(doc, base, "PLANE")
     else:
         select_obj(doc, base)
+    if distance < 0:                                     # the API ignores the sign
+        distance, flip = -distance, not flip
     opt = K.swRefPlaneReferenceConstraint_Distance | (K.swRefPlaneReferenceConstraint_OptionFlip if flip else 0)
     if doc.FeatureManager.InsertRefPlane(opt, distance / 1e3, 0, 0, 0, 0) is None:
         raise SwxError("offset plane failed")
@@ -1062,7 +1124,7 @@ def set_material(doc, name, database="SOLIDWORKS Materials"):
 def mass_props(doc, coordsys=None):
     """Mass properties of the active doc/config: volume mm^3, mass g, area mm^2, density g/cm^3,
     com (x, y, z) mm - in the model origin frame, or in the named coordinate system if given.
-    'mass_overridden' (single-body parts only) is True when the file carries an ASSIGNED mass or
+    'mass_overridden' (parts only) is True when the file carries an ASSIGNED mass or
     centre of mass - then suppressing or editing features does not move the part's reported centre
     of mass at all. An assigned mass ALONE (centre of mass left as calculated) is not flagged: compare
     'density_g_cm3' with the material's. Supplied parts sometimes do this; it is legitimate, report it, do not "fix" it. Uses IMassProperty2: the older IMassProperty returns the
@@ -1090,6 +1152,12 @@ def mass_props(doc, coordsys=None):
                 over = (math.dist(g[0:3], c) > 1e-6 or abs(g[5] - mass) > 1e-9 * max(mass, 1e-9))
     except Exception:
         pass
+    if not over and doc.GetType() == K.swDocPART:         # only the mass assigned: the density above adapts to it
+        try:
+            o = cast(mp.GetOverrideOptions(), "IMassPropertyOverrideOptions")
+            over = bool(o.OverrideMass or o.OverrideCenterOfMass or o.OverrideMomentsOfInertia)
+        except Exception:
+            pass
     return {"volume_mm3": vol * 1e9, "mass_g": mass * 1e3, "area_mm2": mp.SurfaceArea * 1e6,
             "density_g_cm3": mp.Density / 1e3, "com_mm": tuple(v * 1e3 for v in c), "mass_overridden": over}
 

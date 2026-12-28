@@ -2,12 +2,14 @@
     python -u tests/test_flow.py
 Needs SOLIDWORKS closed (the test starts it with the add-in and closes it again, restoring the add-in's
 start-up flag) or already running WITH Flow Simulation loaded (then it is left open).
-Disk: three small solves (about 10 MB each); every result folder is deleted as soon as it is read and
+Disk: some 16 small solves (about 10 MB each); every result folder is deleted as soon as it is read and
 test_out/flow is removed at the end. Refuses to solve with less than swx_flow.MIN_FREE_GB free.
 
   A  laminar pipe built here, project created from the installed template: Hagen-Poiseuille by hand.
   B  the installed validation model '02 - Parallel plates' (stored project): theory u_max = 1.5 u_av,
      dP/dx = 3 mu u_av / h^2 (validations.pdf chapter 3).
+  C-J other kinds of project, goals, fans, porous, rotation, result tables: reference beside each check.
+Nothing appears on the screen with:  python hidden_desktop.py -t 1500 tests/test_flow.py
 """
 import sys, math, traceback, os, shutil, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -220,6 +222,216 @@ try:
         T("B: parallel plates - u_max and dP/dx against theory (3 %)", t_plates)
         T("B: results cleaned (< 0.3 MB of locked definition files left)", lambda: (clean_results(pb), folder_mb(pb.folder) < 0.3 or 1 / 0))
         cleanup()
+
+    # ---- every other kind of project, goal, feature and result table (EFD API layer)
+    def box_part(name, boxes):
+        """boxes: (z0, length, outer side, inner side or None), separate bodies Boss-Extrude1..n"""
+        d = new_part()
+        for z0, ln, a, i in boxes:
+            s = Sketch(d, offset_plane(d, "Front Plane", z0).Name if z0 else "Front Plane")
+            for q in (a, i):
+                if q:
+                    s.rect(-q / 2, -q / 2, q / 2, q / 2)
+            extrude(d, s.close(), ln, merge=False)
+        save_as(d, os.path.join(OUT, name))
+        return d
+
+    def at(d, axis, pos, area=0, amax=1e9):
+        """planar faces normal to an axis (0 x, 1 y, 2 z) at a position (mm)"""
+        return [f for f in faces(d) if f["type"] == "plane" and abs(f["point"][axis] - pos) < 1e-4
+                and abs(f["normal"][axis]) > .9 and area < f["area"] < amax]
+
+    def run(p, **kw):
+        r = solve(p, timeout=200, log=None)
+        assert r["ok"], r
+        if r["attempts"] > 1:
+            print("     (%s: solver started at attempt %d)" % (p.name, r["attempts"]))
+        return {k: v["value"] for k, v in goals(p).items()}
+
+    # (F comes first: after the external project C this SOLIDWORKS session would refuse its point goals, see flow.md)
+    # F  duct: fan on its curve, porous plug, conjugate heating, tables, picture
+    def t_duct():
+        import numpy as np
+        d = box_part("duct.SLDPRT", [(0, 200, 64, 60), (0, 3, 64, None), (197, 3, 64, None), (100, 20, 60, None)])
+        fan = "109P0612H602 (60x60x20)"
+        inl, out = at(d, 2, 3, 4000), at(d, 2, 197, 4000)
+        p = new_project("fan", fluid="Air")
+        add_porous(p, "Isotropic", body="Boss-Extrude4", name="plug")
+        add_fan(p, fan, inl, name="FAN")
+        add_bc(p, "EnvironmentPressure", out, name="out")
+        add_surface_goal(p, "VolumeFlow", inl, name="Q"); add_surface_goal(p, "StaticPressure", inl, name="p1")
+        for z in (95, 125):
+            add_point_goal(p, "StaticPressure", 0, 0, z / 1e3, name="p%d" % z)
+        mesh_level(p, 5)
+        g = run(p); Q = abs(g["Q"]); c = fan_curve(fan)
+        a = close_to(g["p1"] - 101325, float(np.interp(Q, [x for x, _ in c], [y for _, y in c])), 2, "fan curve")
+        b = close_to(g["p95"] - g["p125"], 200 * Q * 1.2045 * .02 / .0036, 4, "porous dp")
+        s = surface_parameters(p, ["Pressure"], inl)["local"]["Pressure [Pa]"]["average"]
+        assert abs(s - g["p1"]) < .01, (s, g["p1"])
+        png = cut_plot(p, "Pressure", "YZ", 0, os.path.join(OUT, "cut.png"))
+        from PIL import Image
+        n = len(set(Image.open(png).convert("RGB").resize((300, 190)).getdata()))
+        assert n > 200, "picture has %d colours" % n
+        mid = []                                           # upstream / downstream of the plug: the position must count
+        for z in (60, 160):
+            im = Image.open(cut_plot(p, "Pressure", "XY", z, os.path.join(OUT, "cut%d.png" % z))).convert("RGB")
+            mid.append(im.getpixel((im.width // 2 + 15, im.height // 2 + 25)))
+        assert sum(abs(a - b) for a, b in zip(*mid)) > 60, "cut plots at z = 60 and 160 look the same: %s" % mid
+        clean_results(p)
+        p = new_project("conj", fluid="Air", conduction=True, solid="Aluminum", wall="adiabatic")
+        enable_body(p, False, body="Boss-Extrude4")
+        add_bc(p, "InletVelocity", inl, name="in", Velocity=1.0); add_bc(p, "EnvironmentPressure", out, name="out")
+        add_volume_source(p, body="Boss-Extrude1", name="heat", HeatGenerationRate=10.0)
+        add_surface_goal(p, "Temperature", out, calc="bulk", name="Tb"); add_surface_goal(p, "MassFlow", inl, name="m")
+        add_equation_goal(p, "Q air", "{m}*1006*({Tb}-293.2)")
+        mesh_level(p, 3)
+        D, B = project_info(p)["domain"], bbox(d)
+        assert all(D[2 * i] * 1e3 <= B[0][i] and D[2 * i + 1] * 1e3 >= B[1][i] for i in range(3)), (D, B)   # conduction: whole model
+        assert [f.Name for f in features(d)] and feature(d, "Boss-Extrude1").Name == "Boss-Extrude1"         # not hidden by Flow's
+        r = solve(p, timeout=200, log=None, full=True)
+        assert r["ok"] and r["stop"] == "maximum travels" and r["travels"] >= 3.99 and calc_options(p)["goals_convergence"], r
+        e = close_to(abs(goals(p)["Q air"]["value"]), 10, 1, "energy balance")
+        clean_results(p); save(d); close(d)
+        return a, b, e, n
+    # I  mixture and fully developed inlet: laminar plane-ish duct 4 x 4 mm, 120 long
+    def t_mix():
+        d = box_part("mix.SLDPRT", [(0, 126, 8, 4), (0, 3, 8, None), (123, 3, 8, None)])
+        inl, out = at(d, 2, 3, 15, 1000), at(d, 2, 123, 15, 1000)
+        p = new_project("mix", fluid=["Methane", "Nitrogen"], flow="laminar")
+        concentrations(p, Methane=0, Nitrogen=1)
+        add_bc(p, "InletVelocity", inl, name="IN", Velocity=1.0); add_bc(p, "EnvironmentPressure", out, name="OUT")
+        c = concentrations(p, "IN", Methane=0.3, Nitrogen=0.7)
+        assert abs(c["Methane"] - 0.3) < 1e-9 and c == concentrations(p, "IN"), c
+        r0 = _refuses(lambda: concentrations(p, "IN", Methane=0.3, Nitrogen=0.3))
+        add_surface_goal(p, "StaticPressure", inl, name="p"); add_surface_goal(p, "VolumeFlow", inl, name="Q", convergence=False)
+        mesh_level(p, 4)
+        r = solve(p, timeout=200, log=None); assert r["ok"] and r["stop"] and r["travels"] > 0, r
+        flat = goal(p, "p") - 101325
+        n = [x for x in result_parameters(p, "fraction") if "ethane" in x]
+        m, v = [next(iter(surface_parameters(p, [next(x for x in n if x.startswith(k))], out)["local"].values()))["average"] for k in ("Mass", "Volume")]
+        a = close_to(m, .3, 1, "mass fraction at the outlet"), close_to(v, .3 / 16.04 / (.3 / 16.04 + .7 / 28.01), 1, "volume fraction")
+        developed_inlet(p, "IN"); solve(p, timeout=200, log=None)
+        dev = goal(p, "p") - 101325
+        assert 0.6 * flat < dev < 0.97 * flat, (flat, dev)              # no entrance loss any more
+        clean_results(p); save(d); close(d)
+        return a, flat, dev
+    T("I: gas mixture (1 %), fully developed inlet lowers the pressure drop, travels and stop reason", t_mix)
+    T("F: fan on its curve (2 %), porous plug (4 %), conjugate energy balance (1 %), table, picture", t_duct)
+
+    # C  external air, 2D cylinder Re 40: C_D 1.5-1.6 (literature), global + equation goal
+    def t_ext():
+        d = new_part()
+        s = Sketch(d, "Front Plane"); s.circle(0, 0, 5); extrude(d, s.close(), 4, midplane=True)
+        save_as(d, os.path.join(OUT, "cyl.SLDPRT"))
+        u = 40 * 1.8134e-5 / 1.2045 / .01
+        p = new_project("ext", analysis="external", fluid="Air", flow="laminar", flow2d="Z", velocity=(u, 0, 0),
+                        domain_box=(-.08, .16, -.08, .08, -.001, .001))
+        s = read_settings(p)
+        assert s["analysis"] == "external" and s["flow2d"] == "Z" and abs(s["velocity"][0] - u) < 1e-9, s
+        add_global_goal(p, "XForce", name="Fx")
+        add_equation_goal(p, "CD", "{Fx}/(0.5*1.2045*%.8g^2*0.01*0.002)" % u)
+        mesh_level(p, 5)
+        g = run(p)
+        assert abs(g["CD"] - g["Fx"] / (.5 * 1.2045 * u * u * .01 * .002)) < 1e-6 * abs(g["CD"]), g
+        clean_results(p); save(d); close(d)
+        return close_to(g["CD"], 1.55, 6, "CD")
+    T("C: external air, cylinder Re 40, global and equation goal: C_D 1.55 (6 %)", t_ext)
+
+    # J  symmetry side of an external domain: drag of a cube, half model against the whole one. The two automatic meshes
+    # differ (level 3 -> 4 alone changes this drag by 12 %), so 8 %; the reversed wake on the plane proves the side is no free stream
+    def t_sym():
+        d = new_part(); s = Sketch(d, "Front Plane"); s.rect(-10, -10, 10, 10); extrude(d, s.close(), 20, midplane=True)
+        save_as(d, os.path.join(OUT, "cube.SLDPRT"))
+        r = _refuses(lambda: new_project("no", analysis="external", fluid="Air", flow2d="Z", velocity=(5, 0, 0), symmetry="ymin"))
+        F = {}
+        for n, y0, kw in (("whole", -.05, {}), ("half", 0, {"symmetry": "ymin"})):
+            p = new_project(n, analysis="external", fluid="Air", velocity=(5, 0, 0), domain_box=(-.05, .09, y0, .05, -.05, .05), **kw)
+            assert symmetry_sides(p) == (("ymin",) if kw else ()) and abs(read_settings(p)["velocity"][0] - 5) < 1e-9, symmetry_sides(p)
+            add_global_goal(p, "XForce", name="Fx"); mesh_level(p, 3); F[n] = run(p)["Fx"]
+            w = point_value(p, "X_velocity", .015, .0006, 0); assert w < 0, w; clean_results(p)
+        save(d); close(d)
+        return r, close_to(2 * F["half"], F["whole"], 8, "2 x half model")
+    T("J: symmetry side: drag of half a cube = half (8 %), reversed wake on the plane", t_sym)
+
+    # D  natural convection in a square cavity, Ra 1e4: Nu 2.243 (de Vahl Davis)
+    def t_nat():
+        L = 21.26
+        d = box_part("cav.SLDPRT", [(0, 1, L + 4, None), (1, 4, L + 4, L), (5, 1, L + 4, None)])
+        p = new_project("nat", fluid="Air", flow="laminar", flow2d="Z", gravity=True, exclude_cavities=False)
+        h, c = at(d, 0, -L / 2), at(d, 0, L / 2)
+        add_wall(p, h, name="hot", temperature=298.2); add_wall(p, c, name="cold", temperature=288.2)
+        add_surface_goal(p, "HeatTransferRate", h, name="Qh")
+        mesh_level(p, 4)
+        g = run(p); clean_results(p); save(d); close(d)
+        return close_to(abs(g["Qh"]) / (.0258 * 10 * .004), 2.243, 4, "Nu")
+    T("D: gravity + wall temperatures: cavity Ra 1e4 Nu 2.243 (4 %)", t_nat)
+
+    # E  heat conduction in solids only: two materials, fixed temperature, source; transient cooling; contact layer
+    def t_solid():
+        d = box_part("stack.SLDPRT", [(0, 10, 20, None), (10, 10, 20, None), (20, 2, 20, None)])
+        p = new_project("lay", fluid="Air", conduction=True, fluid_flow=False, solid="Steel Stainless 302", wall="adiabatic")
+        add_solid_material(p, "Alumina (96%)", body="Boss-Extrude2")
+        add_volume_source(p, body="Boss-Extrude3", name="src", HeatGenerationRate=5.0)
+        add_volume_source(p, body="Boss-Extrude1", name="sink", Temperature=293.2)
+        mesh_level(p, 4); run(p)
+        q = "Temperature (Solid) [K]"
+        t = volume_parameters(p, "Temperature (Solid)", body="Boss-Extrude3")["local"][q]["maximum"]
+        a = close_to(t - 293.2, 12500 * (.01 / 24.7 + .001 / 16.3), 4, "layer dT")
+        add_contact_resistance(p, at(d, 2, 20)[:1], resistance=1e-3, name="cr"); run(p)
+        t2 = volume_parameters(p, "Temperature (Solid)", body="Boss-Extrude3")["local"][q]["maximum"]
+        b = close_to(t2 - t, 12.5, 20, "contact dT (coarse mesh)")
+        clean_results(p)
+        p = new_project("cool", fluid="Air", conduction=True, fluid_flow=False, solid="Copper", transient=200.0, time_step=2.0,
+                        solid_temperature=373.2, wall="htc", wall_value=100.0, fluid_temperature=293.2)
+        mesh_level(p, 3); run(p)
+        t = volume_parameters(p, "Temperature (Solid)", body="Boss-Extrude2")["local"][q]["average"]
+        c = close_to(t - 293.2, 80 * math.exp(-100 * .00256 * 200 / (8960 * 385 * 8.8e-6)), 6, "lumped cooling")
+        clean_results(p); save(d); close(d)
+        return a, b, c
+    T("E: solids only: layers (4 %), contact resistance (20 %), transient cooling (6 %)", t_solid)
+
+    # G  rotation: global frame about Z, sliding region: Couette torque between cylinders 10 / 20 mm
+    def t_rot():
+        d = new_part()
+        def ring(z, h, r, i=None):
+            s = Sketch(d, offset_plane(d, "Front Plane", z).Name if z else "Front Plane"); s.circle(0, 0, r)
+            if i:
+                s.circle(0, 0, i)
+            extrude(d, s.close(), h, merge=False)
+        ring(3, 10, 25, 20); ring(0, 3, 25); ring(13, 3, 25); ring(3, 10, 10); ring(3, 10, 15, 10)
+        save_as(d, os.path.join(OUT, "couette.SLDPRT"))
+        cyl = lambda r: [f for f in faces(d) if f["type"] == "cylinder" and abs(f["radius"] - r) < 1e-6]
+        p = new_project("glob", fluid="Air", flow="laminar", flow2d="Z", rotation="global", omega=1.0, axis="Z",
+                        exclude_cavities=False)
+        enable_body(p, False, body="Boss-Extrude5")
+        add_wall(p, cyl(20), name="stator", stator=True)
+        add_surface_goal(p, "ZMoment", cyl(20), name="T")
+        mesh_level(p, 4)
+        calc_options(p, max_iterations=300, max_travels=1e6, goals_convergence=False, refinement=False)    # spin-up is slow
+        g = run(p); clean_results(p)
+        a = close_to(abs(g["T"]), 4 * math.pi * 1.8145e-5 * .01 / 7500, 4, "global torque")
+        p = new_project("slid", fluid="Air", flow="laminar", flow2d="Z", rotation="sliding", exclude_cavities=False,
+                        transient=15.0, time_step=0.1)
+        add_rotating_region(p, -1.0, body="Boss-Extrude5", name="Rot")
+        add_surface_goal(p, "ZMoment", cyl(20), name="T")
+        mesh_level(p, 4)
+        g = run(p); clean_results(p); save(d); close(d)
+        return a, close_to(abs(g["T"]), 4 * math.pi * 1.8145e-5 * .01 / 7500, 12, "sliding torque")
+    T("G: global rotating frame about Z (4 %), sliding region (12 %): Couette torque", t_rot)
+
+    def t_refuse():
+        d = box_part("ref.SLDPRT", [(0, 5, 20, None)])
+        r = [_refuses(lambda: new_project("x", analysis="external", fluid="Air", conduction=True, wall="htc", wall_value=5.0)),
+             _refuses(lambda: new_project("x", fluid="Aer")), _refuses(lambda: new_project("x", axis="Z"))]
+        assert project_names() == [], project_names()
+        p = new_project("x", fluid="Air", units="SI (m-kg-s)")
+        assert read_settings(p)["units"] == "SI (m-kg-s)"
+        r.append(_refuses(lambda: add_equation_goal(p, "e", "{nothing}*2")))
+        r.append(_refuses(lambda: add_wall(p, faces(d)[:1], htc=5.0)))
+        save(d); close(d)
+        return r
+    T("H: wrong settings are refused and leave no project behind", t_refuse)
+    cleanup()
 finally:
     try:
         cleanup()

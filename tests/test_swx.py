@@ -31,6 +31,39 @@ T("volume check2", lambda: (mass_props(doc)["volume_mm3"], exp - math.pi*100*20)
 T("fillet 4 vertical edge", lambda: fillet(doc, [e["obj"] for e in find_edges(doc, lambda e: e["type"]=="line" and near(e["p1"][:2], (0,0)) and near(e["p2"][:2], (0,0)))], 5).Name)
 T("chamfer", lambda: chamfer(doc, [e["obj"] for e in find_edges(doc, lambda e: e["type"]=="line" and near(e["mid"], (100,20,20), 0.01))], 3).Name)
 T("offset plane", lambda: offset_plane(doc, "Top Plane", 80).Name)
+def square_repair():
+    d = new_part(); sk = Sketch(d, "Front Plane"); real = sk.m
+    class Squares:                                    # a rectangle tool that makes squares
+        def __getattr__(self, n): return getattr(real, n)
+        def CreateCornerRectangle(self, a, b, c, x, y, z): return real.CreateCornerRectangle(a, b, c, min(x, y), min(x, y), z)
+    sk.m = Squares(); sk.rect(0, 0, 40, 30); sk.m = real
+    extrude(d, sk.close(), 20); v = mass_props(d)["volume_mm3"]; n = len(edges(d)); close(d)
+    assert abs(v - 24000) < 1e-6 and n == 12, (v, n)
+    return v
+T("Sketch.rect repairs a rectangle that came out square", square_repair)
+def planes():
+    d = new_part(); out = []
+    for dist, flip, z in ((12, False, 12), (12, True, -12), (-12, False, -12), (-12, True, 12)):
+        f = offset_plane(d, "Front Plane", dist, flip)
+        got = cast(f.GetSpecificFeature2(), "IRefPlane").Transform.ArrayData[11] * 1e3
+        assert abs(got - z) < 1e-6, (dist, flip, got)
+        sk = Sketch(d, f.Name); sk.circle(0, 0, 3)
+        e = extrude(d, sk.close(), 2, merge=False)
+        out.append([round(b.GetBodyBox()[i] * 1e3, 3) for b in bodies(d) if b.Name == e.Name for i in (2, 5)])
+    close(d)
+    assert out == [[12, 14], [-12, -10], [-12, -10], [12, 14]], out
+    return out
+T("offset_plane: negative distance = other side; extrude still goes to +normal", planes)
+def assigned():
+    d = new_part(); sk = Sketch(d, "Front Plane"); sk.rect(0, 0, 20, 10); extrude(d, sk.close(), 10); set_density(d, 2.7)
+    a = mass_props(d)
+    mp = cast(d.Extension.CreateMassProperty2(), "IMassProperty2")
+    o = cast(mp.GetOverrideOptions(), "IMassPropertyOverrideOptions"); o.OverrideMass = True
+    assert o.SetOverrideMassValue(0.05) and mp.SetOverrideOptions(o, K.swThisConfiguration, None)
+    b = mass_props(d); close(d)
+    assert not a["mass_overridden"] and abs(a["mass_g"] - 5.4) < 1e-6 and b["mass_overridden"] and abs(b["mass_g"] - 50) < 1e-6, (a, b)
+    return a["mass_g"], b["mass_g"]
+T("mass_overridden when only the mass is assigned", assigned)
 def boss2():
     sk = Sketch(doc, "Right Plane"); print("   right: to_sketch(0,10,5) =", sk.to_sketch(0,10,5))
     sk.circle(-10, 30, 6); return sk.close()

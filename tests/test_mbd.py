@@ -140,7 +140,61 @@ T("dx_location_dim hole 1 -> hole 2: 50, origin = the x=25 hole", lambda: eq([(r
 pl, holes = geo(doc)
 T("dx_location_dim bottom -> top plane: 60", lambda: eq([round(a["nominal"], 6) for a in dx_location_dim(doc, pl(1, 0), pl(1, 60))], [60.0]))
 pl, holes = geo(doc)
-T("dx_gtol flatness on the top face", lambda: eq([a["type"] for a in dx_gtol(doc, "flatness", pl(1, 60))], ["Flatness"]))
+GT = T("dx_gtol flatness on the top face", lambda: dx_gtol(doc, "flatness", pl(1, 60)))
+T("  one Flatness", lambda: eq([a["type"] for a in GT], ["Flatness"]))
+T("  dx_set_frame fills it: 0.07", lambda: eq(dx_set_frame(GT[0], "0.07")[0], "0.07"))
+T("  no dangling annotations", lambda: eq((dangling_annotations(doc), [a["name"] for a in dx_annotations(doc) if a["dangling"]]), ([], [])))
+
+
+def status_colours():
+    d = new_part()
+    try:
+        s = Sketch(d, "Front Plane"); s.rect(0, 0, 50, 30); extrude(d, s.close(), 10)
+        f = [q for q in faces(d) if is_plane(q, 0, 0)][0]
+        none = dx_status_colors(d, os.path.join(OUT, "status0.png"))
+        dx_datum(d, f)                                       # a datum plane alone: constrained, a feature with a colour
+        g = [q for q in faces(d) if is_plane(q, 1, 30)][0]
+        h = [q for q in faces(d) if is_plane(q, 1, 0)][0]
+        dx_location_dim(d, h, g)
+        got = dx_status_colors(d, os.path.join(OUT, "status1.png"))
+        assert none["green"] + none["yellow"] + none["red"] == 0 and got["green"] + got["yellow"] + got["red"] > 0.9, (none, got)
+        return got
+    finally:
+        close(d)
+
+
+T("dx_status_colors: no colour without DimXpert features, coloured faces with them", status_colours)
+
+
+def scoped():
+    d = build(os.path.join(OUT, "B_scope.SLDPRT"))
+    try:
+        p, h = geo(d)
+        dx_auto_scheme(d, datums=[p(2, 0), p(1, 0), p(0, 0)], features=[h[0]])
+        # the equal hole joins as a pattern, but no overall sizes 20 / 60 / 100 appear
+        return eq(sorted(a["type"] for a in dx_annotations(d)), ["CompositeDistanceBetween"] * 2 + ["Diameter"])
+    finally:
+        close(d)
+
+
+T("dx_auto_scheme with a scope: only the hole given (and its equal) is dimensioned", scoped)
+
+
+def dangle():
+    d = build(os.path.join(OUT, "B_dangle.SLDPRT"))
+    try:
+        p, h = geo(d)
+        dx_size_dim(d, h[0])
+        n = len(dangling_annotations(d))
+        select(d, [f.Name for f in features(d) if f.GetTypeName2() in ("Cut", "ICE")][0], "BODYFEATURE")
+        d.Extension.DeleteSelection2(1); rebuild(d)                       # (suppressing it only gives 'suppressed')
+        return eq((n, dx_annotations(d), [a["dimxpert"][:9] for a in dangling_annotations(d)]), (0, [], ["Diameter1"]))
+    finally:
+        close(d)
+
+
+T("dangling_annotations after the hole is gone", dangle)
+activate(doc)
 
 
 def _refuse():

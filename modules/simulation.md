@@ -40,6 +40,13 @@ Needs the Simulation add-in (installed with SOLIDWORKS Premium / Simulation lice
 Faces, edges and vertices are passed as swx objects or the dicts of `find_faces` / `find_edges`
 (lists for several). Get them AFTER the last geometry change; entity objects go stale on rebuild.
 
+The first `probe` / `nodal` of a result type fetches the table of ALL nodes over COM: 10 s at 50 000 nodes, more than
+5 min at 260 000 (the solve took 25 s), later readings are immediate. Stay below about 100 000 nodes, refine locally with
+`mesh_control`, or ask for extremes with `api_minmax`. The per-node calls `Get...ComponentForAllStepsAtNode` give error 4 in static studies.
+
+Disk: with Simulation in use the free space on C: falls by several GB (page file) and comes back when SOLIDWORKS is
+closed: restart it below 2 GB free.
+
 Speed: mesh 1-6 s, solve 1-4 s for 5-30 k nodes (high quality). SOLIDWORKS sat at 2.5-3 GB after
 dozens of studies and reached 11 GB after about 150; call `restart_sw(max_gb=4)` + `sim_load()`
 between jobs.
@@ -446,7 +453,7 @@ name: components in that system - with an AXIS, `SX` = radial, `SY` = tangential
 | `cyclic_symmetry(s, face1, face2, axis)` | The two cut faces of a sector + the axis. |
 | `centrifugal(s, axis, omega, alpha=0)` | rad/s, rad/s^2. |
 | `bearing_load(s, faces, csys, fx, fy)` | Sinusoidal bearing pressure on a hole; csys Z = hole axis. |
-| `pressure_nonuniform(s, faces, value, csys, const, x, y, xy, xx, yy)` | p = value x polynomial in the csys coordinates (m). |
+| `pressure_nonuniform(s, faces, value, csys, const, x, y, xy, xx, yy)` | p = value x polynomial in the csys coordinates (m). Hydrostatic: a coordinate system at any height (`doc.FeatureManager.InsertCoordinateSystem(False, False, False)` = at the origin), then `value=rho*g`, `const=` height of the liquid surface, `y=-1`. |
 | `distributed_mass(s, faces, kg)` | Non-structural mass. `remote_load(...)` (section 2) covers remote force / moment. |
 | `spring(s, ents1, ents2, k_normal, k_shear, kind='flat', total=True)` | Spring connector between parallel faces / concentric cylinders / two vertices. |
 | `elastic_support(s, faces, k_normal, k_shear=0, total=False)` | Spring foundation, (N/m)/m^2. |
@@ -457,7 +464,7 @@ name: components in that system - with an AXIS, `SX` = radial, `SY` = tangential
 | `adaptive(s, 'p' or 'h' or None, ...)`, `adaptive_history(s)` | Adaptive options; see 8.5 for what works. |
 | `mesh_quality(s)` | `max_aspect`, `worst_jacobian`, node and element counts. |
 | `convergence(s, quantity, sizes, **mesh_kw)` | Manual convergence table (section 2) - the reliable way. |
-| `beams(s)`, `to_beam`, `beam_define`, `beam_joints`, `beam_load`, `beam_mesh`, `beam_forces`, `beam_stress_minmax` | Beam studies: see the limits in 8.4. |
+| `beams(s)`, `to_beam`, `beam_define`, `beam_joints`, `beam_load`, `beam_mesh`, `beam_forces`, `beam_stress_minmax`; `beam_end_block`, `beam_end_fix`, `beam_end_stiff`, `beam_end_face` | Beam studies: loads, fixing ends, limits in 8.4. |
 
 ### 8.2 Recipes
 
@@ -536,20 +543,37 @@ bearing_load(s, hole_faces, "Coordinate System1", fy=-400.0)   # csys Z along th
 
 ### 8.4 Beams and trusses - what the API can and cannot do (measured)
 
-- Works: structural members of a weldment are beams in a new study automatically (`beams(s)`);
-  `to_beam(s, body)` converts an extruded body; `beam_define` sets beam / truss and a material;
-  `beam_joints(s)` recalculates joints; `beam_load(s, 'Structural Member1[2]', (Fx, Fy, Fz),
-  per_length=True)` puts a total or distributed load on a WHOLE beam; `beam_mesh(s)` meshes
-  (`CreateMesh(0, 0, 0)` fails on beam studies with error 5 - a non-zero size is needed);
-  a study that ALREADY has its joint fixtures (created in the user interface) meshes, runs and
-  gives frequencies, displacements, `beam_forces`, `beam_stress_minmax`.
-- **Not possible**: fixtures and loads on JOINTS. `AddRestraint` / `AddForce3(selection type
-  1 = joints)` refuse every entity that could stand for a joint (vertex, sketch point, body, face:
-  errors 16 / 17 / 18), a stored joint fixture reports 0 entities, and `SelectByID2` at a joint
-  position hangs SOLIDWORKS. So a beam study cannot be built from nothing through the API.
-- `GetBeamForcesForEntities` returned the elements of the first beam whatever beam was selected:
-  trust `beam_forces` only on single-beam studies / for the support end of the first beam.
-- **Workaround**: mesh the member as a SOLID (or shell) - a cantilever came out
+- Structural members of a weldment are beams in a new study automatically (`beams(s)`); `to_beam(s, body)`
+  converts an extruded body, then `beam_joints(s)`. Bars whose axes meet are joined.
+- **Fixing a beam end**: joints take no fixtures by program (`AddRestraint` / `AddForce3` with selection type
+  1 refuse every entity, errors 16-18; `SelectByID2` at a joint hangs SOLIDWORKS). Instead bond the end to a
+  solid block that touches its end face, and fix the block (one block per end; embedding the beam did not bond;
+  a truss member at a block gave error 24):
+
+  ```python
+  k = beam_end_block(doc, end_face)                    # before the study; the face is flush with the beam's end
+  s = new_study(doc, "b", results_dir=R, solver=1)     # 1 = direct solver
+  to_beam(s, "Boss-Extrude1"); beam_joints(s)
+  beam_end_fix(s, k)                                   # block 10 x stiffer than steel, far face fixed
+  beam_define(s, E=2e5, nu=0.3, density=7850, yield_strength=250, shear=1)      # LAST material call
+  beam_load(s, "Boss-Extrude1", (0, -100, 0))          # total N, or per_length=True: N/m; moment=(0, 0, 50) N.m
+  mesh(s, size=20, mesher="standard"); run(s); reactions(s, beam_end_face(s, k))
+  ```
+  Concentrated end load: a second block (`beam_end_stiff`) + `remote_load(s, beam_end_face(s, k2), end_point,
+  force_=, moment=)`. Cantilever (uniform, end force + moment, axial) within 0.3 %, fixed portal frame: thrust and
+  corner moment within 0.1 % of the frame formulas. A block 100 x stiffer than steel gave garbage (seen by `run`).
+- Which section axis is direction 1 or 2 can change from run to run on a square section: read both moments.
+- Point load inside a span: split the bar there, or superpose by hand.
+- **Order**: every material call resets the shear factors and the torsional constant, and `material_custom` without
+  `bodies=` overwrites the beams' material: `beam_define(..., shear=1, torsion=mm^4)` last. The API property
+  `BeamTorsionalConstant` itself is in m^4. `BeamDistForMaxShearStress` cannot be read.
+- `beam_joints` finds nothing on imported bodies before `to_beam`. `beam_mesh(s)` for studies of beams only
+  (`CreateMesh(0, 0, 0)` fails with error 5); with blocks (mixed) use `mesh(s, size=, mesher="standard")`.
+- `run` checks the equilibrium of mixed beam studies, except with gravity (`equilibrium_note`).
+- `GetBeamForcesForEntities` returns the elements of ONE beam whatever beam was selected, not always the same
+  one: with several beams trust `beam_forces` only after recognising the beam from its values; support reactions
+  come from the blocks.
+- Alternative: mesh the member as a SOLID (or shell) - a cantilever came out
   within 1.9 % of beam theory with a coarse 2-in mesh (0.03 % from SOLIDWORKS' own solid result) - and use the hand formulas of 8.7 for axial
   force, bending moment, shear and deflection; a truss is statics by hand (method of joints) with
   delta = F L / (A E) per member.

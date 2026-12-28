@@ -81,11 +81,15 @@ Measured facts behind the readers (do not rediscover):
 - `IDimXpertTolerance.Get*Datums` returns nothing on this install even when the frame shows
   A|B|C; `datums` is then filled from the displayed control frame (modifier `None`).
 - A flatness / form tolerance created through the API reads `tolerance` 0.0 until edited in the
-  UI when created with `dx_gtol`; auto-scheme tolerances read their real values.
+  UI or with `dx_set_frame` when created with `dx_gtol`; auto-scheme tolerances read their real values.
 - Tolerance STATUS per feature (under / fully / over constrained, the `(-)` / `(+)` marks in the
-  DimXpertManager) is not exposed by the API. `dx_show_status(doc, True)` only switches the
-  colour display on. Judge constraint status by reasoning: a feature needs its size and its
-  location in each needed direction, once.
+  DimXpertManager) is no API value, but readable: `dx_status_colors(doc, "a.png", view)` shows the
+  status, takes a snapshot and gives the shares of green (fully) / yellow (under) / red (over
+  constrained); look at the picture for which face it is, from two opposite views. Cross-check by
+  reasoning: a feature needs its size and its location in each needed direction, once.
+- `dangling` in `dx_annotations` = the geometry is gone (`IAnnotation.IsDangling()`). Dangling ones can
+  be missing from `dx_annotations`: `dangling_annotations(doc)` looks among all annotations.
+- `merged` (`IAnnotation.Visible` = 3) marks a duplicate that is displayed once with an instance count.
 
 ## 3. Creating
 
@@ -94,15 +98,15 @@ methods return False even on success - success is judged by new annotations / fe
 
 | helper | does | notes |
 |---|---|---|
-| `dx_auto_scheme(doc, part_type="prismatic"/"turned", tolerance="plus_minus"/"geometric", pattern="linear"/"polar", datums=[f1, f2, f3], features=None)` | Auto Dimension Scheme | give datum faces (primary, secondary, tertiary) - without them nothing is created. Block with 2 holes: plus-minus -> 6 annotations; geometric -> 3 datums, flatness, 2 perpendicularities, 3 sizes, diameter, position at MMC to A|B|C. Takes about a second and is repeatable (same result on two fresh copies). More measured behaviour below the table |
+| `dx_auto_scheme(doc, part_type="prismatic"/"turned", tolerance="plus_minus"/"geometric", pattern="linear"/"polar", datums=[f1, f2, f3], features=None)` | Auto Dimension Scheme | give datum faces (primary, secondary, tertiary) - without them nothing is created. `features=[faces]` limits the scope (selection marks: datums 0, scope faces 51, 52, ...). The API returns False even on success: count annotations. Block with 2 holes: plus-minus -> 6 annotations; geometric -> 3 datums, flatness, 2 perpendicularities, 3 sizes, diameter, position at MMC to A|B|C. Takes about a second and is repeatable (same result on two fresh copies). More measured behaviour below the table |
 | `dx_size_dim(doc, face, selector="default")` | Size Dimension | a hole gets Diameter and its hole pattern is created automatically |
 | `dx_location_dim(doc, origin_face, feature_face, direction="normal"/"x"/"y"/"z")` | Location Dimension | plane-plane, plane-hole, hole-hole verified; first selection is the ORIGIN feature; between two parallel hole axes give `direction="x"` / `"y"` for the component asked ("measured along X") |
 | `dx_datum(doc, face)` | Datum | next free letter; letters keep counting after Delete All |
-| `dx_gtol(doc, "flatness", face)` | Geometric Tolerance | creates the frame with default value; datum references / value editing are UI |
+| `dx_gtol(doc, "flatness", face)` | Geometric Tolerance | creates the frame, often empty; fill it: `dx_set_frame(annotation, "0.2", ("A", "B"))` (`IGtol.SetFrameValues2`) |
 | `dx_pattern(doc, faces, kind="collection"/"manual"/"linked")` | Pattern Feature | collection of two holes verified |
-| `dx_copy_scheme(doc, source_path)` | Import Scheme from another similar DOCUMENT into the active configuration (which must have no scheme) | Copy Scheme between configurations of the same part: UI only, `RunCommand(2017)` opens the PropertyManager |
+| `dx_copy_scheme(doc, source_path)` | Import Scheme from another similar DOCUMENT into the active configuration (which must have no scheme). A message box would block the call for ever: the helper closes one-button boxes; if it still hangs, `sw_dialogs()` from a second process | Copy Scheme between configurations of the same part: UI only, `RunCommand(2017)` opens the PropertyManager |
 | `dx_delete_all(doc)` | Delete All Tolerances | names keep counting up afterwards (`Simple Hole3`), never rely on `...1` |
-| `dx_show_status(doc, on)` | Show Tolerance Status colours | |
+| `dx_show_status(doc, on)` | Show Tolerance Status colours | `dx_status_colors(doc, png)` reads them |
 | `dx_set(doc, LocationDistanceTolUpperValue=0.3, ...)` | change DimXpert document defaults (mm / deg) | keeps upper/lower in step for Symmetric types |
 | `insert_annotation_view(doc, "front"/"back"/"left"/"right"/"top"/"bottom"/"iso"/...)`, `activate_annotation_view`, `move_to_annotation_view(doc, [annotations], "Notes Area")` | create / activate / assign | the Notes Area itself cannot be created by API (see 4) |
 | `add_model_note(doc, text, at=(x,y,z), view=None)` | note in the active or named annotation view | |

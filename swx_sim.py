@@ -1089,7 +1089,9 @@ def run(s, attempts=3, check=True, tol=0.05):
         out["equilibrium_note"] = "beam mesh: not checked - compare beam_forces() at the supports with hand statics"
         return out
     check_sane(s)
-    if s.loads and not s.loads_known:
+    if any(l["kind"] == "gravity" for l in s.loads) and _has_beams(s):
+        out["equilibrium_note"] = "not checked: gravity with beams (their weight is not known here) - compare reactions(s) with rho A L g"
+    elif s.loads and not s.loads_known:
         out["equilibrium_note"] = "not checked: a load whose resultant is not tracked here (set_load_value edit, centrifugal, bearing, non-uniform pressure) - compare reactions(s) with your hand value"
     elif s.loads:
         try:
@@ -1379,7 +1381,8 @@ def _locate(s, pt, k=40):
     idx = _index(s)
     p = np.array(pt, dtype=float)
     d = ((cen - p) ** 2).sum(axis=1)
-    order = np.argsort(d)[:k]
+    order = np.argpartition(d, k)[:k] if len(d) > k else np.arange(len(d))
+    order = order[np.argsort(d[order])]
     best = None
     for ei in order:
         cn = conn[ei]
@@ -1437,7 +1440,8 @@ def probe(s, comp, point, mode="interp", on=None, tol=None, ref=None, step=None)
     Returns a dict: value, mode, node / distance (nearest) or element / inside (interp; 'inside' is
     the smallest natural coordinate, >= 0 inside the element, slightly negative = point just
     outside the mesh, e.g. on the true curved surface between chord nodes), at.
-    A point farther than tol (default: one global element size) from the mesh raises."""
+    A point farther than tol (default: one global element size) from the mesh raises.
+    The first reading fetches the whole result table: 10 s at 50 000 nodes, over 5 min at 260 000; then it is immediate."""
     np = _np()
     v = nodal(s, comp, ref, step)
     ids, xyz = nodes(s)
@@ -1478,8 +1482,12 @@ def reactions(s, entities=None):
     (GetReactionForcesAndMomentsWithSelections).
     The reaction is the force the SUPPORT exerts on the model: reactions + applied loads = 0."""
     np = _np()
-    r = s.results.GetReactionForcesAndMomentsWithSelections(1, None, 0, _ents(_lst(entities)) if entities is not None else None, None, None, 0)
-    per_node, tot, each, err = r
+    for _ in range(2):                     # error 1 ('no results') came once on good results and not again
+        r = s.results.GetReactionForcesAndMomentsWithSelections(1, None, 0, _ents(_lst(entities)) if entities is not None else None, None, None, 0)
+        per_node, tot, each, err = r
+        if err != 1:
+            break
+        time.sleep(1)
     if err:
         raise SwxError("reactions failed: swsResultsError_e=%s" % err)
     a = np.array(per_node, dtype=float).reshape(-1, 9)
@@ -2399,6 +2407,13 @@ def friction(c, mu):
 
 # ---------------------------------------------------------------- beams (see simulation.md: API limits)
 
+def _has_beams(s):
+    try:
+        return cwi(s.cw.BeamManager, "ICWBeamManager").BeamCount > 0
+    except Exception:
+        return False
+
+
 def beams(s):
     """Bodies treated as beams in the study: [{'index', 'type': 'beam' | 'truss', 'end1', 'end2'
     ('rigid' | 'hinge' | 'slide' | 'manual'), 'obj'}]. Structural members of a weldment are beams
@@ -2425,9 +2440,12 @@ def to_beam(s, body=0):
     return beams(s)
 
 
-def beam_define(s, which=None, truss=None, E=None, nu=None, density=None, yield_strength=None, end1=None, end2=None):
+def beam_define(s, which=None, truss=None, E=None, nu=None, density=None, yield_strength=None, end1=None, end2=None,
+                shear=None, torsion=None):
     """Set beam / truss type, end connections ('rigid' | 'hinge' | 'slide') and a custom material
-    on the beams (which = indices, default all)."""
+    on the beams (which = indices, default all). shear = shear factor of both directions (1 = whole area),
+    torsion = torsional constant in mm^4. EVERY material call resets both without a word, also material_custom() without
+    bodies=, which takes the beams along: give them here, in the last call before the mesh."""
     conn = {"rigid": 0, "hinge": 1, "slide": 2}
     for b in beams(s):
         if which is not None and b["index"] not in _lst(which):
@@ -2449,6 +2467,15 @@ def beam_define(s, which=None, truss=None, E=None, nu=None, density=None, yield_
             e = o.SetBeamBodyMaterial(_raw(m))
             if e:
                 raise SwxError("SetBeamBodyMaterial failed: %s" % e)
+        if shear is not None or torsion is not None:
+            o.BeamBeginEdit()
+            if shear is not None:
+                o.BeamShearY = o.BeamShearZ = float(shear)
+            if torsion is not None:
+                o.BeamTorsionalConstant = torsion * 1e-12                 # m^4
+            e = o.BeamEndEdit()
+            if e:
+                raise SwxError("BeamEndEdit failed: %s" % e)
     return beams(s)
 
 
@@ -2472,17 +2499,87 @@ def _beam_sel(s, body_name):
     return o
 
 
-def beam_load(s, body_name, vector, moment=(0, 0, 0), per_length=False, ref="Front Plane"):
+def beam_load(s, body_name, vector=(0, 0, 0), moment=(0, 0, 0), per_length=False, ref="Front Plane"):
     """Force (N) / moment (N*m) on a WHOLE BEAM, total (spread uniformly) or per metre of length
     (per_length=True); components along the reference plane's directions (Front Plane: X, Y, Z
-    like force()). body_name = the SOLIDWORKS body name ('Structural Member1[2]')."""
+    like force()). body_name = the SOLIDWORKS body name ('Structural Member1[2]'). A concentrated end load:
+    force() / remote_load() on the far face of a block made with beam_end_block()."""
     b = _beam_sel(s, body_name)
-    v = [float(x) for x in vector] + [float(x) for x in moment]
-    f, err = s.lbc.AddForce3(0, 2, 2, 0, 0, 0, [0.0], [0.0], False, False, 0, 0, 2, 0.0, v, False, False,
-                             [_raw(b)], _ref(s.doc, ref), bool(per_length), 0)
+    v, m = [float(x) for x in vector], [float(x) for x in moment]
+    if not any(v) and not any(m):
+        raise SwxError("zero load")
+    code = sum(1 << i for i, x in enumerate(v + m) if x)
+    f, err = s.lbc.AddForce3(0, 2, 2, 0, 0, 0, [0.0], [0.0], False, False, 0, 0, code, 0.0, [abs(x) or 1.0 for x in v + m],
+                             False, False, [_raw(b)], _ref(s.doc, ref), bool(per_length), 0)
     if f is None or err:
         raise SwxError("AddForce3 on a beam failed: swsForceError_e=%s" % err)
-    return cwi(f, "ICWForce")
+    f = cwi(f, "ICWForce")
+    # AddForce3 stores 1 N (1 N.m) whatever Comps says: the values only arrive through the edit
+    f.ForceBeginEdit()
+    f.Unit = 0
+    f.SetForceComponentValues2(*([bool(x) for x in v] + v))
+    f.SetMomentComponentValues2(*([bool(x) for x in m] + m))
+    e = f.ForceEndEdit()
+    if e:
+        raise SwxError("ForceEndEdit on a beam failed: swsForceEndEditError_e=%s" % e)
+    got = list(f.GetForceComponentValues2(0, 0, 0, 0.0, 0.0, 0.0)[-3:]) + list(f.GetMomentComponentValues2(0, 0, 0, 0.0, 0.0, 0.0)[-3:])
+    if any(x and abs(g - x) > 1e-6 * abs(x) for g, x in zip(got, v + m)):
+        raise SwxError("beam load read back as %s, wanted %s" % (got, v + m))
+    if per_length:
+        s.loads_known = False                    # total = value x beam length, not tracked
+    else:
+        x = [q for q in bodies(s.doc) if q.Name == body_name]
+        at = [c * 1e3 for c in x[0].GetMassProperties(1.0)[0:3]] if x else None
+        _record(s, "beam load", body_name, F=v, M=m, at=at)
+    return f
+
+
+def beam_end_block(doc, end_face, size=None, depth=None):
+    """Solid block (separate body) on the end face of a bar that will be a beam -> {'body', 'point', 'normal'}. Make it
+    BEFORE the study: joints take no fixtures or loads by program, but the beam end bonds to a solid it touches
+    (default global bonding). size = side (default 3 x the section), depth default = half of it. One block per end; use
+    new_study(solver=1). Then beam_end_fix(s, block), or force() / remote_load() on its far face (beam_end_face)."""
+    f = end_face                                        # a face dict of faces() / find_faces()
+    n, c = f["normal"], [(f["box"][0][i] + f["box"][1][i]) / 2 for i in range(3)]
+    size = float(size or 3 * max(f["box"][1][i] - f["box"][0][i] for i in range(3)))
+    depth = float(depth or size / 2)
+    sk = Sketch(doc, f["obj"])
+    x, y = sk.to_sketch(*c)
+    sk.rect(x - size / 2, y - size / 2, x + size / 2, y + size / 2)
+    name, old = sk.close(), {b.Name for b in bodies(doc)}
+    want = [c[i] + n[i] * depth for i in range(3)]
+    for rev in (False, True):
+        ft = extrude(doc, name, depth, reverse=rev, merge=False)
+        b = [q for q in bodies(doc) if q.Name not in old][0]
+        bb = b.GetBodyBox()
+        if all(bb[i] * 1e3 - 1e-3 <= want[i] <= bb[i + 3] * 1e3 + 1e-3 for i in range(3)):
+            return {"body": b.Name, "point": tuple(want), "normal": tuple(n)}
+        select(doc, ft.Name, "BODYFEATURE")
+        doc.EditDelete()
+    raise SwxError("could not build the end block outwards")
+
+
+def beam_end_face(s, block):
+    """The face of the block away from the beam (face dict)."""
+    p, n = block["point"], block["normal"]
+    r = [f for f in faces(s.doc) if f["type"] == "plane" and near(f["normal"], n, 1e-6)
+         and abs(sum((f["point"][i] - p[i]) * n[i] for i in range(3))) < 1e-3
+         and all(f["box"][0][i] - 1e-3 <= p[i] <= f["box"][1][i] + 1e-3 for i in range(3))]
+    if len(r) != 1:
+        raise SwxError("far face of the block not found")
+    return r[0]
+
+
+def beam_end_stiff(s, block, E=2e6, nu=0.3):
+    """Make the block nearly rigid (10 x steel, no mass; 100 x steel gave garbage results): with the beam's own material
+    its local give adds about 2 % of deflection."""
+    return material_custom(s, E, nu, 1e-3, 1e6, name="rigid block", bodies=["(%s)" % block["body"]])
+
+
+def beam_end_fix(s, block):
+    """Fix a beam end through its block: stiff material + fixed far face. Reaction: reactions(s, beam_end_face(s, block))."""
+    beam_end_stiff(s, block)
+    return fix(s, beam_end_face(s, block))
 
 
 def beam_mesh(s, size=50.0):
@@ -2502,7 +2599,7 @@ BEAM_STRESS = {"axial": 0, "bending1": 1, "bending2": 2, "torsional": 3, "worst"
 def beam_forces(s, body_name, comp="axial", step=1):
     """Beam element end forces (N, N*m) as [(element, end1, end2), ...]. comp: axial | shear1 |
     shear2 | moment1 | moment2 | torque (directions 1, 2 = the section's local axes). MEASURED
-    LIMIT: on this install the call returns the elements of the FIRST beam of the study whatever
+    LIMIT: on this install the call returns the elements of ONE beam of the study (which one varies) whatever
     body is selected - reliable only for single-beam studies or for the reactions at the first
     beam's end; cross-check with hand statics."""
     a, err = s.results.GetBeamForcesForEntities(BEAM_FORCE[comp], int(step), [_raw(_beam_sel(s, body_name))], 0, 0)

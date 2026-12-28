@@ -801,46 +801,6 @@ def _text_of(h, msg_text, msg_count=None):
     return out[0] if msg_count is None else out
 
 
-class _ok_boxes:
-    """While active, single-button SOLIDWORKS message boxes are closed (they would block the call that raised
-    them for ever). count = how many there were."""
-    def __init__(self, pid):
-        self.pid, self.count, self._stop = pid, 0, False
-
-    def _run(self):
-        import win32con, win32gui, win32process
-
-        def top(h, _):
-            if (win32gui.IsWindowVisible(h) and win32gui.GetClassName(h) == "#32770"
-                    and win32process.GetWindowThreadProcessId(h)[1] == self.pid):
-                b = []
-                win32gui.EnumChildWindows(h, lambda c, __: (win32gui.GetClassName(c) == "Button"
-                                                            and win32gui.IsWindowVisible(c) and b.append(c)) or True, None)
-                if len(b) == 1 and h not in self._seen:
-                    self._seen.add(h)
-                    self.count += 1
-                    win32gui.PostMessage(b[0], win32con.BM_CLICK, 0, 0)
-            return True
-        while not self._stop:
-            try:
-                win32gui.EnumWindows(top, None)
-            except Exception:
-                pass
-            time.sleep(0.3)
-
-    def __enter__(self):
-        import threading
-        self._seen = set()
-        self._t = threading.Thread(target=self._run, daemon=True)
-        self._t.start()
-        return self
-
-    def __exit__(self, *a):
-        self._stop = True
-        self._t.join(2)
-        return False
-
-
 def boundary_end_conditions(doc, feature_, dir1=(), dir2=()):
     """Set the end conditions of an existing Boundary Surface on its PROPERTY PAGE (window messages to the
     page's own controls: no mouse, no keyboard, no focus needed). The API has no working route.
@@ -909,7 +869,7 @@ def boundary_end_conditions(doc, feature_, dir1=(), dir2=()):
 
     clear(doc)
     f.Select2(False, 0)
-    boxes = _ok_boxes(pid)
+    boxes = ok_boxes(pid)
     with boxes:
         _on_page(sw, f, want, ctl, pick, chosen, length_field, notify, told)
     if any(e[0] == f.Name for e in feature_errors(doc)):

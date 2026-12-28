@@ -876,5 +876,67 @@ if want("symm"):
         save(doc); close(doc); return a, b
     T("symm: spring connector (total stiffness) and elastic support (distributed stiffness) give F / k (1 %)", conn)
 
+# =========================================================================== beams: fixtures, loads
+if want("beams"):
+    def _bar(doc, plane, at, b, h, length):
+        sk = Sketch(doc, plane); x, y = sk.to_sketch(*at); sk.rect(x - b / 2, y - h / 2, x + b / 2, y + h / 2)
+        return extrude(doc, sk.close(), length, merge=False)
+
+    def _tip(s, comp, p):
+        import numpy as np
+        _, xyz = nodes(s)
+        return float(nodal(s, comp)[((xyz - np.array(p)) ** 2).sum(axis=1).argmin()])
+
+    def bcant():                                            # b20 x h30 x 1000, E 2e5: uniform, end force, moment
+        L, b, h, E = 1000.0, 20.0, 30.0, 2e5
+        I, sh = b * h ** 3 / 12, 1 / (E / 2.6 * b * h)
+        doc = new_part(); _bar(doc, "Right Plane", (0, 0, 0), b, h, L)
+        save_as(doc, os.path.join(OUT, "beams_c.SLDPRT"))
+        n = bodies(doc)[0].Name
+        k1, k2 = [beam_end_block(doc, find_faces(doc, lambda f: is_plane(f, 0, x) and f["area"] < 601)[0]) for x in (0, L)]
+        assert len(bodies(doc)) == 3
+
+        def go(name, load):
+            s = new_study(doc, name, results_dir=RES, solver=1)
+            to_beam(s, n); beam_joints(s); beam_end_fix(s, k1); beam_end_stiff(s, k2)
+            beam_define(s, E=E, nu=0.3, density=7850, yield_strength=250, shear=1)
+            load(s); mesh(s, size=20, mesher="standard"); r = run(s)
+            return s, r
+        s, r = go("u", lambda s: beam_load(s, n, (0, -100, 0)))
+        a = close_to(_tip(s, "UY", (L, 0, 0)), -(100 * L ** 3 / (8 * E * I) + 50 * L * sh), 1.0, "uniform load"); assert r["equilibrium"]["ok"], r
+        s, r = go("e", lambda s: remote_load(s, beam_end_face(s, k2), (L, 0, 0), force_=(0, -100, 0), moment=(0, 0, 20)))
+        c = close_to(_tip(s, "UY", (L, 0, 0)), -(100 * L ** 3 / (3 * E * I) + 100 * L * sh) + 20e3 * L ** 2 / (2 * E * I), 1.0, "end force + moment")
+        s, r = go("m", lambda s: beam_load(s, n, moment=(0, 0, 50)))
+        d = close_to(_tip(s, "UY", (L, 0, 0)), 50e3 * L ** 2 / (3 * E * I), 1.0, "moment spread over the length")
+        s, r = go("g", lambda s: gravity(s, (0, -9.81, 0)))
+        assert r["equilibrium"] is None and "warning" not in r, r
+        g = close_to(reactions(s)["model_F"][1], 7850 * b * h * L * 1e-9 * 9.81, 0.5, "weight")
+        save(doc); close(doc); return a, c, d, g
+    T("beams: cantilever fixed through a block: uniform load, end force + moment, spread moment (1 %), weight", bcant)
+
+    def bframe():                                           # fixed portal 1000 x 1000, 20 x 20, 1000 N on the beam
+        L = 1000.0
+        doc = new_part()
+        for at, pl in (((0, 0, 0), "Top Plane"), ((L, 0, 0), "Top Plane"), ((0, L, 0), "Right Plane")):
+            _bar(doc, pl, at, 20, 20, L)
+        save_as(doc, os.path.join(OUT, "beams_f.SLDPRT"))
+        bx = {b.Name: b.GetBodyBox() for b in bodies(doc)}
+        top = [q for q, v in bx.items() if v[1] > 0.5][0]
+        ks = [beam_end_block(doc, find_faces(doc, lambda f: is_plane(f, 1, 0) and f["box"][0][0] < x < f["box"][1][0])[0]) for x in (0, L)]
+        s = new_study(doc, "f", results_dir=RES, solver=1)
+        to_beam(s, list(bx)); beam_joints(s)
+        for k in ks:
+            beam_end_fix(s, k)
+        beam_define(s, E=2e5, nu=0.3, density=7850, yield_strength=250, shear=1)
+        beam_load(s, top, (0, -1000, 0)); mesh(s, size=20, mesher="standard"); r = run(s)
+        R = [reactions(s, beam_end_face(s, k))["F"] for k in ks]
+        out = (close_to(abs(R[0][0]), 1000 / 12, 1.0, "thrust w L^2 / (4 h (k + 2))"), close_to(R[1][1], 500, 0.1, "vertical"),
+               
+               # beam_forces returns ONE of the beams, not always the same: its larger END moment is the corner's (column base: half of it)
+               close_to(max(abs(x) for c in ("moment1", "moment2") for m in [beam_forces(s, top, c)] for x in (m[0][1], m[-1][2])), 1000 / 18, 1.0, "corner moment"))
+        assert r["equilibrium"]["ok"], r
+        save(doc); close(doc); return out
+    T("beams: fixed portal frame: thrust and corner moment of the frame formula (1 %)", bframe)
+
 print("\nFAILED:", [n for n, ok in res if not ok])
 print("cleanup: removed %d result files" % cleanup_results(RES))

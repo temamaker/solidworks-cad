@@ -267,7 +267,8 @@ def dx_annotations(doc, config=None, views=True):
       kind ('size' / 'location' / 'geometric' / 'datum'), feature (name of the feature it is applied to),
       model_feature, display (type of the display entity: 'dimension', 'gtol', 'datum_tag' ...),
       view (name of the annotation view that owns the display entity; views=False skips the lookup),
-      suppressed.
+      suppressed, dangling (its geometry is gone; see also dangling_annotations()), merged (a duplicate that is
+      displayed only once, with an instance count: IAnnotation.Visible = 3).
     Dimensions (size / location): nominal, plus, minus (minus is NEGATIVE for a symmetric tolerance),
       upper, lower (limits), tol_type (as the API reports it - measured: 'PlusMinusNoNominal' for a dimension
       carrying its own symmetric/bilateral tolerance from the document defaults, 'BlockToleranceNoNominal'
@@ -297,6 +298,8 @@ def dx_annotations(doc, config=None, views=True):
                 an = cast(de, "IAnnotation")
                 d["display"] = ANN_TYPES.get(an.GetType(), an.GetType())
                 d["display_obj"] = an
+                d["dangling"] = bool(an.IsDangling())
+                d["merged"] = an.Visible == 3               # a duplicate shown once with an instance count
                 av = an.AnnotationView
                 d["view"] = None
                 if av is not None and views:
@@ -614,8 +617,8 @@ def dx_datum(doc, face, selector="default", length_mm=None, config=None):
 def dx_gtol(doc, kind, face, config=None):
     """Geometric Tolerance on a face (kind: 'flatness', 'position', 'perpendicularity', 'surface_profile' ...).
     IDimXpertPart.InsertGtol creates the feature control frame with the document's default value and no
-    datum references; fill it through the returned display entity (IGtol.SetFrameValues2 /
-    SetFrameSymbols2, see mbd.md 4). Returns the new annotation dicts."""
+    datum references; fill it with dx_set_frame(annotation, "0.2", ("A", "B")).
+    Returns the new annotation dicts."""
     part, before = _names(doc, config)
     _sel(doc, [face])
     return _created(doc, config, before, lambda: part.InsertGtol(GTOL[kind] if isinstance(kind, str) else kind))
@@ -657,12 +660,12 @@ def dx_auto_scheme(doc, part_type="prismatic", tolerance="plus_minus", pattern="
         opt.FeatureFilters = int(filters)
     opt.ScopeAllFeature = features is None
     objs = list(datums) + list(features or ())
-    if objs:
-        _sel(doc, objs)
+    if objs:                                            # selection marks: datums 0, scope faces 51, 52, ...
+        _sel(doc, objs, [0] * len(datums) + [51 + i for i in range(len(features or ()))])
     else:
         clear(doc)
     n0 = part.GetAnnotationCount()
-    r = part.AutoDimensionScheme(opt)
+    r = part.AutoDimensionScheme(opt)                   # False even when the scheme was made: count annotations
     n1 = part.GetAnnotationCount()
     if n1 <= n0:
         raise SwxError("Auto Dimension Scheme created nothing (returned %r); give datum faces" % (r,))
@@ -677,11 +680,64 @@ def dx_delete_all(doc, config=None):
 
 
 def dx_show_status(doc, on=True, config=None):
-    """Show Tolerance Status on/off (the green / yellow / red face colouring). The API only switches the
-    DISPLAY: the per-feature status (fully / under / over constrained) is not exposed - mbd.md 5."""
+    """Show Tolerance Status on/off (the green / yellow / red face colouring). The status itself is no API value:
+    read it from the colours - dx_status_colors(doc), or look at a snapshot."""
     part = dx_part(doc, config)
     part.ShowToleranceStatus = bool(on)
     return bool(part.ShowToleranceStatus)
+
+
+def dx_status_colors(doc, path, view="iso", size=(1400, 1000)):
+    """Tolerance status read from the face colours: snapshot of one view with the status shown -> {'green', 'yellow',
+    'red': share of the coloured pixels, 'path'}. green = fully, yellow = under, red = over constrained; faces that
+    keep the model colour belong to no DimXpert feature. Only the faces that this view shows count, and a model that
+    is green / yellow / red itself disturbs it: LOOK at the picture for which face it is. Colours: installed defaults."""
+    from PIL import Image
+    import colorsys
+    was = bool(dx_part(doc).ShowToleranceStatus)
+    dx_show_status(doc, True)
+    try:
+        snapshot(doc, path, view, size=size)
+    finally:
+        dx_show_status(doc, was)
+    n = {"green": 0, "yellow": 0, "red": 0}
+    im = Image.open(path).convert("RGB")
+    im.thumbnail((500, 500), Image.NEAREST)
+    for r, g, b in im.getdata():
+        h, s, v = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+        if s > 0.5 and v > 0.2:
+            h *= 360
+            k = "red" if h < 20 or h > 340 else "yellow" if 40 < h < 75 else "green" if 80 < h < 160 else None
+            if k:
+                n[k] += 1
+    t = sum(n.values())
+    out = {k: round(v / t, 3) if t else 0.0 for k, v in n.items()}
+    out["path"] = path
+    return out
+
+
+def dx_set_frame(annotation, tolerance, datums=()):
+    """Fill the control frame of a geometric tolerance (dict of dx_gtol / dx_annotations): tolerance as TEXT in document
+    units ('0.2'), datums = up to three letters. Needed when dx_gtol left the frame empty. Returns the frame read back
+    as (tol1, tol2, datum1, datum2, datum3)."""
+    g = cast(annotation["display_obj"].GetSpecificAnnotation(), "IGtol")
+    d = [str(x) for x in datums] + [""] * (3 - len(datums))
+    if not g.SetFrameValues2(1, str(tolerance), "", *d):
+        raise SwxError("SetFrameValues2 refused %r %r" % (tolerance, datums))
+    return tuple(g.GetFrameValues(1) or ())
+
+
+def dangling_annotations(doc):
+    """Annotations that have lost their geometry (dangling): [{'name', 'type', 'dimxpert', 'view'}]. They can be missing
+    from dx_annotations(), so they are looked for among all annotations of the document (Extension.GetAnnotations)."""
+    out = []
+    for x in doc.Extension.GetAnnotations() or ():
+        a = cast(x, "IAnnotation")
+        if a.IsDangling():
+            t = a.GetType()
+            out.append({"name": a.GetName(), "type": ANN_TYPES.get(t, t), "obj": a, "view": view_of(doc, a),
+                        "dimxpert": a.GetDimXpertName() if a.IsDimXpert() else None})
+    return out
 
 
 def dx_copy_scheme(doc, source_path, config=None):
@@ -691,10 +747,11 @@ def dx_copy_scheme(doc, source_path, config=None):
     use the UI command 'Copy Scheme' (mbd.md 4): no API. Returns dx_scheme() afterwards."""
     cfg = config or active_config(doc)
     part = dx_part(doc, cfg)
-    ok = part.ImportScheme(source_path, cfg)
+    with ok_boxes() as b:                               # its message box would block the call for ever
+        ok = part.ImportScheme(source_path, cfg)
     s = dx_scheme(doc, cfg)
     if not ok and not s["annotations"]:
-        raise SwxError("ImportScheme failed for %s" % source_path)
+        raise SwxError("ImportScheme failed for %s%s" % (source_path, " (SOLIDWORKS showed a message box)" if b.count else ""))
     return s
 
 
